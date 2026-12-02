@@ -70,6 +70,17 @@ pub struct RiskRule {
     pub name_match: Option<String>,
     #[serde(default)]
     pub file_category: Option<String>,
+    /// 只按**目录名**匹配，不测整条路径。
+    ///
+    /// 为什么需要第三种模式：`matches()` 原本只有"带分隔符 → 只测 path"和
+    /// "纯词 → path + name"两种。`cache` 这种词放进纯词模式会命中路径中段的
+    /// 任意 `\cache\` 子目录，导致候选数翻倍（实测 50,625 → 105,172）、
+    /// 扫描耗时 2.1×（63→145s）、峰值内存 477 MB。它需要的是"只认名字"。
+    ///
+    /// `#[serde(default)]`：DB 里存的自定义规则和 IPC 传来的规则都没有这个字段，
+    /// 缺省 false 才能反序列化不炸。
+    #[serde(default)]
+    pub name_only: bool,
 }
 
 impl RiskRule {
@@ -120,15 +131,17 @@ impl RiskRule {
         // 却不想让"路径中段出现过 cache"的任意子目录都命中（那会让候选数翻倍，
         // 实测 D 盘 5 万 → 10.5 万）。现在的绕法是把 `cache` 放进规则模式表、
         // 靠白名单（appdata 门控）兜底，属于"用下游门控补上游表达力不足"。
-        // 要加的话：给 RiskRule 增加 `name_only: Vec<String>`（或用 `name_match` 的
-        // 语义扩展），并在 `matching_rule`/`rule_verdict` 两处同步，改一次要跑一条
-        // "候选数不翻倍"的回归断言。
+        // 现已补上第三种（`RiskRule::name_only`，只认目录名），`cache` 走的就是它；
+        // 该字段的语义在 `matches()` / `pathguard::hits_for_veto` 两处同步，
+        // 回归断言见 `name_only_matches_name_but_not_path_segment`。
         if self.patterns.is_empty() {
             return self.file_category.is_some();
         }
 
         self.patterns.iter().any(|pattern| {
-            if pattern.contains('/') || pattern.contains('\\') {
+            if self.name_only {
+                test_rule_pattern(pattern, &lower_name)
+            } else if pattern.contains('/') || pattern.contains('\\') {
                 test_rule_pattern(pattern, &lower_path)
             } else {
                 test_rule_pattern(pattern, &lower_path) || test_rule_pattern(pattern, &lower_name)
@@ -150,6 +163,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: None,
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "browser-cache".into(),
@@ -170,6 +184,7 @@ fn default_rules() -> Vec<RiskRule> {
             // `ccache` / `Cache_Data` 交给 `file-category-dev-cache` 与删除期白名单。
             name_match: None,
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "nvidia-dx-cache".into(),
@@ -180,6 +195,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some("/dxcache".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "npm-cache".into(),
@@ -190,6 +206,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some("npm-cache".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "pip-cache".into(),
@@ -200,6 +217,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some("pip".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "cargo-cache".into(),
@@ -211,6 +229,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some(".cargo".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "delivery-optimization".into(),
@@ -221,6 +240,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some("deliveryoptimization".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "recycle-bin".into(),
@@ -231,6 +251,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: Some("$recycle.bin".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "file-category-dev-cache".into(),
@@ -241,6 +262,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: true,
             name_match: None,
             file_category: Some("dev_cache".into()),
+            name_only: false,
         },
         RiskRule {
             id: "file-category-build".into(),
@@ -251,6 +273,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: Some("build".into()),
+            name_only: false,
         },
         RiskRule {
             id: "file-category-dependency".into(),
@@ -261,6 +284,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: Some("dependency".into()),
+            name_only: false,
         },
         RiskRule {
             id: "downloads-old".into(),
@@ -271,6 +295,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: Some("downloads".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "large-logs".into(),
@@ -281,6 +306,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: Some("log".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "winsxs".into(),
@@ -291,6 +317,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: Some("winsxs".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "windows-installer".into(),
@@ -302,6 +329,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: Some("installer".into()),
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "windows-system".into(),
@@ -312,6 +340,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "program-files".into(),
@@ -322,6 +351,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "wechat-qq-data".into(),
@@ -336,6 +366,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: None,
+            name_only: false,
         },
         RiskRule {
             id: "appdata-config".into(),
@@ -350,6 +381,7 @@ fn default_rules() -> Vec<RiskRule> {
             safe_to_delete: false,
             name_match: None,
             file_category: None,
+            name_only: false,
         },
     ]
 }
@@ -556,20 +588,39 @@ pub fn built_in_rules() -> Vec<RiskRule> {
     //
     // 必须**追加在最后**：`matching_rule` 用 `find()` 取第一条命中，
     // 放末尾它就只能"填空"，永远不会遮蔽已有的具体规则。
-    let mut patterns: Vec<String> = crate::cleaner::REBUILDABLE_CACHE_NAMES
-        .iter()
-        .map(|name| (*name).to_string())
-        .collect();
-    patterns.push(crate::cleaner::REBUILDABLE_CACHE_LOOSE_NAME.to_string());
+    // 规则一：12 个精确名。纯词模式（path + name 都测）——这些名字够独特，
+    // 祖先目录里出现它们恰恰说明里面也是缓存。
     rules.push(RiskRule {
         id: "rebuildable-cache".into(),
-        patterns,
+        patterns: crate::cleaner::REBUILDABLE_CACHE_NAMES
+            .iter()
+            .map(|name| (*name).to_string())
+            .collect(),
         risk_level: RiskLevel::Low,
         category: "developer_cache".into(),
         explanation: "可重建的应用/编译缓存：清理后程序会按需重建".into(),
         safe_to_delete: true,
         name_match: None,
         file_category: None,
+        name_only: false,
+    });
+
+    // 规则二：`cache` 单独一条，且**只认目录名**。
+    //
+    // 为什么不能和上面合并：`cache` 太泛，用纯词模式会命中路径中段的任意
+    // `\cache\` 子目录 → 候选数翻倍（50,625 → 105,172）、扫描 2.1×（63 → 145s）。
+    // 拆开后 `...\AppData\Local\SomeApp\cache` 本体仍被认领（白名单 (b) 分支不再是死代码），
+    // 但它下面的 `js`/`data_0` 这类子目录不会跟着变成候选。
+    rules.push(RiskRule {
+        id: "rebuildable-cache-loose".into(),
+        patterns: vec![crate::cleaner::REBUILDABLE_CACHE_LOOSE_NAME.to_string()],
+        risk_level: RiskLevel::Low,
+        category: "developer_cache".into(),
+        explanation: "应用自建的缓存目录（末段为 cache）：清理后会自动重建".into(),
+        safe_to_delete: true,
+        name_match: None,
+        file_category: None,
+        name_only: true,
     });
 
     rules
@@ -697,6 +748,7 @@ mod tests {
             safe_to_delete: false,
             name_match: None,
             file_category: None,
+            name_only: false,
         };
         assert!(
             rule.matches(&probe("Installer", r"C:/Windows/Installer")),
@@ -718,6 +770,7 @@ mod tests {
             safe_to_delete: true,
             name_match: None,
             file_category: None,
+            name_only: false,
         };
         assert!(temp_rule.matches(&probe("Temp", r"D:/Temp")));
 
@@ -729,5 +782,42 @@ mod tests {
 
         // ④ 完全不相关 → false
         assert!(!temp_rule.matches(&probe("photos", r"D:/photos/2024")));
+    }
+
+    #[test]
+    fn name_only_matches_name_but_not_path_segment() {
+        // `cache` 这类"只认名字"的词：目录本身叫 cache 要命中；
+        // 路径中段出现 \cache\ 但自己叫别的名字，**不能**命中。
+        // 这是 2.1× 扫描回归的钉子（候选数翻倍的根因就是后者被命中）。
+        let loose = RiskRule {
+            id: "pin-name-only".into(),
+            patterns: vec!["cache".into()],
+            risk_level: RiskLevel::Low,
+            category: "developer_cache".into(),
+            explanation: "pin".into(),
+            safe_to_delete: true,
+            name_match: None,
+            file_category: None,
+            name_only: true,
+        };
+
+        // ① 名字命中
+        assert!(loose.matches(&probe("cache", r"D:/AppData/Local/SomeApp/cache")));
+        // ② 路径中段含 cache，但自己叫 js → 不命中
+        assert!(
+            !loose.matches(&probe("js", r"D:/AppData/Local/SomeApp/cache/js")),
+            "name_only 的规则不能命中路径中段的 \\cache\\ 子目录"
+        );
+        // ③ 同理：路径里出现 cache 但名字是 data_0
+        assert!(!loose.matches(&probe("data_0", r"C:/Users/me/AppData/Local/x/cache/data_0")));
+
+        // ④ 对照组：同样的 pattern 用纯词模式（name_only=false）就会命中 ② —— 证明差异来自该字段
+        let mut word = loose.clone();
+        word.name_only = false;
+        word.id = "pin-word".into();
+        assert!(
+            word.matches(&probe("js", r"D:/AppData/Local/SomeApp/cache/js")),
+            "纯词模式应当命中路径中段（这是既有语义，不能被 name_only 改动影响）"
+        );
     }
 }

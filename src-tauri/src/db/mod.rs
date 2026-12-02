@@ -825,6 +825,7 @@ fn create_custom_rule_with(
         safe_to_delete: false,
         name_match: None,
         file_category: None,
+        name_only: false,
     };
     conn.execute(
         "INSERT INTO custom_rules
@@ -873,6 +874,7 @@ fn get_custom_rules_with(
                 safe_to_delete: row.get::<_, i64>(5)? != 0,
                 name_match: None,
                 file_category: None,
+                name_only: false,
             })
         })
         .map_err(|e| format!("Query custom rules error: {}", e))?;

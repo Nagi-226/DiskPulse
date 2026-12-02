@@ -464,6 +464,11 @@ fn hits_for_veto(rule: &RiskRule, probe: &DirInfo) -> bool {
     if rule.matches(probe) {
         return true;
     }
+    // `name_only` 的规则只认目录名：下面的"路径回退"是给短 pattern 补 path 匹配用的，
+    // 对这类规则必须关掉，否则删除期会比扫描期更宽 —— 那正是我们花两轮消灭的分叉。
+    if rule.name_only {
+        return false;
+    }
     let lower_path = probe.path.to_lowercase().replace('/', "\\");
     let lower_name = probe.name.to_lowercase().replace('/', "\\");
 
