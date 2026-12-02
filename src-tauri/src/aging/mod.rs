@@ -139,6 +139,11 @@ where
     let mut file_ages = Vec::new();
     let mut hotspots: HashMap<String, Hotspot> = HashMap::new();
     let mut files_processed = 0usize;
+    // 这两个计数器是"不许把失败伪装成空结果"的依据：
+    // 原实现把 walk / metadata 的错误全部 `continue` 掉，循环结束无条件 Ok，
+    // 于是"磁盘有 73 万文件却报成功 0 个"能光明正大地返回绿色「完成」。
+    let mut walk_errors = 0usize;
+    let mut metadata_errors = 0usize;
 
     for entry in jwalk::WalkDir::new(root).follow_links(false) {
         if scanner::is_cancelled(cancel) {
@@ -146,12 +151,14 @@ where
         }
 
         let Ok(entry) = entry else {
+            walk_errors += 1;
             continue;
         };
         if !entry.file_type().is_file() {
             continue;
         }
         let Ok(metadata) = entry.metadata() else {
+            metadata_errors += 1;
             continue;
         };
 
@@ -192,6 +199,20 @@ where
         }
     }
 
+    // 一个"成功"的 aging 报告，不该在明明有文件的情况下报 0。
+    // 宁可让用户看到错误重试，也不能把失败伪装成空结果。
+    if files_processed == 0 {
+        if walk_errors > 0 || metadata_errors > 0 {
+            return Err(format!(
+                "aging scan produced 0 files with {} walk errors and {} metadata errors",
+                walk_errors, metadata_errors
+            ));
+        }
+        if root_dir_has_entries(root) {
+            return Err("aging scan produced 0 files but the drive root is not empty".to_string());
+        }
+    }
+
     zombie_files.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let zombies_total_size = zombie_files.iter().map(|file| file.size_bytes).sum();
     file_ages.sort_by(|a, b| a.path.cmp(&b.path));
@@ -206,6 +227,13 @@ where
         hotspots,
         file_ages,
     })
+}
+
+/// 根目录里是否还有条目（用来区分"盘是空的"和"扫描没读到"）。
+fn root_dir_has_entries(root: &Path) -> bool {
+    std::fs::read_dir(root)
+        .map(|mut entries| entries.next().is_some())
+        .unwrap_or(false)
 }
 
 fn empty_buckets() -> Vec<AgeBucket> {

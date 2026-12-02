@@ -1,11 +1,17 @@
+#[cfg(all(test, windows, diskpulse_test_manifest))]
+#[link(name = "resource", kind = "static")]
+extern "C" {}
+
 mod aging;
 mod alert;
 pub mod anomaly;
 mod cleaner;
+mod cleanup_scan;
 mod cli;
 mod db;
 mod device;
 pub mod duplicates;
+pub mod events;
 pub mod fileclass;
 pub mod fragmentation;
 pub mod hub;
@@ -47,6 +53,7 @@ pub const SCAN_BATCH_EVENT: &str = "scan-batch";
 pub const LARGE_FILE_PROGRESS_EVENT: &str = "large-file-progress";
 pub const DUPLICATE_SCAN_PROGRESS_EVENT: &str = "duplicate-scan-progress";
 pub const AGING_SCAN_PROGRESS_EVENT: &str = "aging-scan-progress";
+pub const CLEANUP_SCAN_PROGRESS_EVENT: &str = "cleanup-scan-progress";
 pub const CLEAN_PROGRESS_EVENT: &str = "clean-progress";
 pub const CLEANUP_COMPLETE_EVENT: &str = "cleanup-complete";
 pub const FS_EVENT_BATCH: &str = "fs-event-batch";
@@ -67,6 +74,7 @@ static LARGE_FILE_SCAN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None)
 static DUPLICATE_SCAN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static AGING_SCAN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static FRAGMENTATION_SCAN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
+static CLEANUP_SCAN_CANCEL: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 static STORAGE_MONITOR: Mutex<Option<storage::StorageMonitorGuard>> = Mutex::new(None);
 
 fn begin_scan_token() -> Arc<AtomicBool> {
@@ -123,6 +131,27 @@ fn begin_duplicate_scan_token() -> Arc<AtomicBool> {
 
 fn finish_duplicate_scan_token(token: &Arc<AtomicBool>) {
     if let Ok(mut guard) = DUPLICATE_SCAN_CANCEL.lock() {
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, token))
+        {
+            *guard = None;
+        }
+    }
+}
+
+fn begin_cleanup_scan_token() -> Arc<AtomicBool> {
+    let token = Arc::new(AtomicBool::new(false));
+    if let Ok(mut guard) = CLEANUP_SCAN_CANCEL.lock() {
+        if let Some(previous) = guard.replace(token.clone()) {
+            previous.store(true, Ordering::Relaxed);
+        }
+    }
+    token
+}
+
+fn finish_cleanup_scan_token(token: &Arc<AtomicBool>) {
+    if let Ok(mut guard) = CLEANUP_SCAN_CANCEL.lock() {
         if guard
             .as_ref()
             .is_some_and(|current| Arc::ptr_eq(current, token))
@@ -385,6 +414,10 @@ fn get_storage_info(path: String) -> Result<storage::ExternalStorageInfo, String
 /// Start external storage attach/detach monitoring.
 #[tauri::command]
 fn start_storage_monitor(app: AppHandle) -> Result<String, String> {
+    start_storage_monitor_with(events::from_app(&app))
+}
+
+pub fn start_storage_monitor_with(emitter: events::Emitter) -> Result<String, String> {
     let mut guard = STORAGE_MONITOR
         .lock()
         .map_err(|e| format!("Storage monitor lock error: {}", e))?;
@@ -392,13 +425,15 @@ fn start_storage_monitor(app: AppHandle) -> Result<String, String> {
         return Ok("storage monitor already running".into());
     }
 
-    let handle = app.clone();
     let monitor = storage::start_monitor(1500, move |event| {
         let event_name = match event.event_type {
             storage::StorageEventType::Attached => STORAGE_ATTACHED_EVENT,
             storage::StorageEventType::Detached => STORAGE_DETACHED_EVENT,
         };
-        let _ = handle.emit(event_name, &event);
+        emitter(
+            event_name,
+            serde_json::to_value(&event).unwrap_or(serde_json::Value::Null),
+        );
     })?;
 
     *guard = Some(monitor);
@@ -591,14 +626,20 @@ fn refresh_dirty_drive_cache(batch: &watcher::FsChangeBatch) -> Vec<DriveInfo> {
     refreshed
 }
 
-fn handle_fs_change_batch(handle: AppHandle, batch: watcher::FsChangeBatch) {
+fn handle_fs_change_batch(emitter: events::Emitter, batch: watcher::FsChangeBatch) {
     let refresh_batch = batch.clone();
-    let refresh_handle = handle.clone();
+    let refresh_emitter = emitter.clone();
 
-    let _ = handle.emit(FS_EVENT_BATCH, batch);
+    emitter(
+        FS_EVENT_BATCH,
+        serde_json::to_value(batch).unwrap_or(serde_json::Value::Null),
+    );
     std::thread::spawn(move || {
         for info in refresh_dirty_drive_cache(&refresh_batch) {
-            let _ = refresh_handle.emit(DRIVE_CACHE_REFRESHED_EVENT, info);
+            refresh_emitter(
+                DRIVE_CACHE_REFRESHED_EVENT,
+                serde_json::to_value(info).unwrap_or(serde_json::Value::Null),
+            );
         }
     });
 }
@@ -606,6 +647,10 @@ fn handle_fs_change_batch(handle: AppHandle, batch: watcher::FsChangeBatch) {
 /// Start the file system watcher on default directories.
 #[tauri::command]
 fn start_fs_watcher(app: AppHandle) -> Result<String, String> {
+    start_fs_watcher_with(events::from_app(&app))
+}
+
+pub fn start_fs_watcher_with(emitter: events::Emitter) -> Result<String, String> {
     let mut guard = WATCHER.lock().map_err(|e| format!("Lock error: {}", e))?;
     if guard.is_some() {
         return Ok("watcher already running".into());
@@ -618,12 +663,11 @@ fn start_fs_watcher(app: AppHandle) -> Result<String, String> {
         debounce_ms: settings.watcher_debounce_ms,
     };
     let dir_list = config.directories.join(", ");
-    let handle = app.clone();
 
     let watcher_guard = platform::providers().fs_watcher.start(
         config,
         Box::new(move |batch| {
-            handle_fs_change_batch(handle.clone(), batch);
+            handle_fs_change_batch(emitter.clone(), batch);
         }),
     )?;
 
@@ -666,7 +710,8 @@ fn get_settings() -> Result<db::AppSettings, String> {
 #[tauri::command]
 fn save_settings(app: AppHandle, settings: db::AppSettings) -> Result<(), String> {
     db::save_settings(&settings)?;
-    scheduler::apply_auto_cleanup_settings(&app, &settings)
+    let emitter = events::from_app(&app);
+    scheduler::apply_auto_cleanup_settings(&emitter, &settings)
 }
 
 #[tauri::command]
@@ -882,7 +927,7 @@ fn detect_anomalies(drive: String) -> Result<anomaly::AnomalyReport, String> {
 /// Run the auto-cleanup pipeline immediately using stored settings.
 #[tauri::command]
 fn run_auto_cleanup_now(app: AppHandle) -> Result<CleanResult, String> {
-    scheduler::run_auto_cleanup_now(Some(app))
+    scheduler::run_auto_cleanup_now(Some(events::from_app(&app)))
 }
 
 /// Get current auto-cleanup scheduler/status summary.
@@ -912,6 +957,36 @@ fn get_disk_health(drive: String) -> Result<recommendations::DiskHealth, String>
 #[tauri::command]
 fn get_health_history(drive: String, limit: usize) -> Result<Vec<db::HealthSnapshot>, String> {
     db::get_health_history(&drive, limit)
+}
+
+/// Scan a drive for cleanup candidates using the built-in + custom risk rules.
+/// 结果按占用大小降序、最多 200 条；受保护路径不会进入候选。
+#[tauri::command]
+fn scan_cleanup_candidates(
+    app: AppHandle,
+    drive: String,
+) -> Result<cleanup_scan::CleanupCandidates, String> {
+    let token = begin_cleanup_scan_token();
+    let result = cleanup_scan::scan_cleanup_candidates(
+        &drive,
+        |progress| {
+            let _ = app.emit(CLEANUP_SCAN_PROGRESS_EVENT, progress);
+        },
+        Some(&token),
+    );
+    finish_cleanup_scan_token(&token);
+    result
+}
+
+/// Cancel an active cleanup candidate scan.
+#[tauri::command]
+fn cancel_cleanup_scan() -> Result<(), String> {
+    if let Ok(guard) = CLEANUP_SCAN_CANCEL.lock() {
+        if let Some(token) = guard.as_ref() {
+            token.store(true, Ordering::Relaxed);
+        }
+    }
+    Ok(())
 }
 
 /// Analyze sampled file fragmentation for a drive.
@@ -1064,82 +1139,18 @@ fn get_file_meta(path: String) -> Result<FileMeta, String> {
 
 /// Internal: start watcher without command signature (used by auto-startup).
 fn start_fs_watcher_internal(app: &AppHandle) -> Result<String, String> {
-    let mut guard = WATCHER.lock().map_err(|e| format!("Lock error: {}", e))?;
-    if guard.is_some() {
-        return Ok("watcher already running".into());
-    }
-    let settings = db::get_settings().unwrap_or_default();
-    let config = watcher::WatcherConfig {
-        directories: watcher::default_watch_dirs(),
-        poll_interval_ms: settings.watcher_poll_interval_ms,
-        debounce_ms: settings.watcher_debounce_ms,
-    };
-    let dir_list = config.directories.join(", ");
-    let handle = app.clone();
-    let watcher_guard = platform::providers().fs_watcher.start(
-        config,
-        Box::new(move |batch| {
-            handle_fs_change_batch(handle.clone(), batch);
-        }),
-    )?;
-    *guard = Some(watcher_guard);
-    Ok(format!("watching: {}", dir_list))
+    start_fs_watcher_with(events::from_app(app))
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn make_batch(paths: &[&str]) -> watcher::FsChangeBatch {
-        watcher::FsChangeBatch {
-            watched_dir: "C:\\Users\\me\\Downloads".into(),
-            events: paths
-                .iter()
-                .map(|path| watcher::FsEvent {
-                    kind: watcher::FsEventKind::Modified,
-                    path: (*path).into(),
-                    is_directory: false,
-                    size_bytes: 1,
-                    previous_size_bytes: Some(0),
-                })
-                .collect(),
-            event_count: paths.len(),
-            timestamp_ms: 1,
-        }
-    }
-
-    #[test]
-    fn top_level_from_path_extracts_drive_root_child() {
-        let (drive, name, path) =
-            top_level_from_path("c:/Users/me/Downloads/file.zip").expect("top dir");
-        assert_eq!(drive, "C");
-        assert_eq!(name, "Users");
-        assert_eq!(path, "C:\\Users");
-    }
-
-    #[test]
-    fn top_level_from_path_skips_protected_roots() {
-        assert!(top_level_from_path("C:\\System Volume Information\\x").is_none());
-        assert!(top_level_from_path("C:\\$Recycle.Bin\\x").is_none());
-    }
-
-    #[test]
-    fn dirty_top_dirs_are_deduplicated_per_drive() {
-        let batch = make_batch(&[
-            "C:\\Users\\me\\Downloads\\a.zip",
-            "C:\\Users\\me\\AppData\\Local\\b.tmp",
-            "D:\\Games\\cache.bin",
-        ]);
-
-        let dirty = dirty_top_dirs_from_batch(&batch);
-        assert_eq!(dirty.get("C").map(|d| d.len()), Some(1));
-        assert!(dirty
-            .get("C")
-            .is_some_and(|dirs| dirs.contains_key("C:\\Users")));
-        assert!(dirty
-            .get("D")
-            .is_some_and(|dirs| dirs.contains_key("D:\\Games")));
-    }
+pub fn init_sidecar_db() -> Result<(), String> {
+    let app_data = platform::providers().system_info.app_data_dir()?;
+    let db_dir = Path::new(&app_data)
+        .join("com.fjl03.diskpulse")
+        .join("DiskPulse");
+    std::fs::create_dir_all(&db_dir)
+        .map_err(|error| format!("Cannot create web DB directory: {error}"))?;
+    db::set_db_path(db_dir.join("diskpulse.db").to_string_lossy().into_owned());
+    db::ensure_tables()
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1263,7 +1274,8 @@ pub fn run() {
                     let app_handle4 = app.handle().clone();
                     std::thread::spawn(move || {
                         std::thread::sleep(std::time::Duration::from_millis(7000));
-                        let _ = scheduler::start_auto_cleanup_scheduler(&app_handle4);
+                        let emitter = events::from_app(&app_handle4);
+                        let _ = scheduler::start_auto_cleanup_scheduler(&emitter);
                     });
                 }
             }
@@ -1303,6 +1315,8 @@ pub fn run() {
             get_recommendations,
             get_disk_health,
             get_health_history,
+            scan_cleanup_candidates,
+            cancel_cleanup_scan,
             analyze_fragmentation,
             get_file_fragmentation,
             cancel_fragmentation_scan,
@@ -1360,4 +1374,60 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_batch(paths: &[&str]) -> watcher::FsChangeBatch {
+        watcher::FsChangeBatch {
+            watched_dir: "C:\\Users\\me\\Downloads".into(),
+            events: paths
+                .iter()
+                .map(|path| watcher::FsEvent {
+                    kind: watcher::FsEventKind::Modified,
+                    path: (*path).into(),
+                    is_directory: false,
+                    size_bytes: 1,
+                    previous_size_bytes: Some(0),
+                })
+                .collect(),
+            event_count: paths.len(),
+            timestamp_ms: 1,
+        }
+    }
+
+    #[test]
+    fn top_level_from_path_extracts_drive_root_child() {
+        let (drive, name, path) =
+            top_level_from_path("c:/Users/me/Downloads/file.zip").expect("top dir");
+        assert_eq!(drive, "C");
+        assert_eq!(name, "Users");
+        assert_eq!(path, "C:\\Users");
+    }
+
+    #[test]
+    fn top_level_from_path_skips_protected_roots() {
+        assert!(top_level_from_path("C:\\System Volume Information\\x").is_none());
+        assert!(top_level_from_path("C:\\$Recycle.Bin\\x").is_none());
+    }
+
+    #[test]
+    fn dirty_top_dirs_are_deduplicated_per_drive() {
+        let batch = make_batch(&[
+            "C:\\Users\\me\\Downloads\\a.zip",
+            "C:\\Users\\me\\AppData\\Local\\b.tmp",
+            "D:\\Games\\cache.bin",
+        ]);
+
+        let dirty = dirty_top_dirs_from_batch(&batch);
+        assert_eq!(dirty.get("C").map(|d| d.len()), Some(1));
+        assert!(dirty
+            .get("C")
+            .is_some_and(|dirs| dirs.contains_key("C:\\Users")));
+        assert!(dirty
+            .get("D")
+            .is_some_and(|dirs| dirs.contains_key("D:\\Games")));
+    }
 }

@@ -1,0 +1,9 @@
+<RCC>
+  <qresource prefix="/theme">
+    <file alias="diskpulse-dark.qss">diskpulse-dark.qss</file>
+  </qresource>
+  <qresource prefix="/icons">
+    <file alias="diskpulse.ico">icons/diskpulse.ico</file>
+    <file alias="diskpulse-256.png">icons/diskpulse-256.png</file>
+  </qresource>
+</RCC>

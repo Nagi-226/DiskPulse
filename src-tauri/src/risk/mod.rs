@@ -90,20 +90,49 @@ impl RiskRule {
         if !category_matches {
             return false;
         }
+        if self.file_category.is_some() {
+            return true;
+        }
 
         if let Some(ref name_pat) = self.name_match {
             let pat = normalize_match_text(name_pat);
-            if lower_name == pat || lower_name.contains(&pat) {
+            // 带分隔符的 pattern 拿目录名去测永远不可能命中（`windows/installer`），
+            // 只能测整条路径；纯词 pattern（`temp`/`logs`）**两边都要测** ——
+            // `D:\Temp\subdir` 这种"关键词只在祖先目录名里"的情况，只有 path 测得到。
+            let hit = if pat.contains('/') || pat.contains('\\') {
+                lower_path == pat || lower_path.contains(&pat)
+            } else {
+                lower_name == pat
+                    || lower_name.contains(&pat)
+                    || lower_path == pat
+                    || lower_path.contains(&pat)
+            };
+            if hit {
                 return true;
             }
         }
 
+        // 技术债：`matches()` 目前只有两种匹配模式 ——
+        //   * 带分隔符的 pattern → **只**测整条 path（`windows/installer`、`chrome/user data`）
+        //   * 纯词 pattern      → path **和** name 都测（`temp`、`cache`）
+        // **缺少第三种：只测 name**。
+        // 真实需求已经在 `cache` 上出现了：我们想认"名字正好是 cache 的目录"，
+        // 却不想让"路径中段出现过 cache"的任意子目录都命中（那会让候选数翻倍，
+        // 实测 D 盘 5 万 → 10.5 万）。现在的绕法是把 `cache` 放进规则模式表、
+        // 靠白名单（appdata 门控）兜底，属于"用下游门控补上游表达力不足"。
+        // 要加的话：给 RiskRule 增加 `name_only: Vec<String>`（或用 `name_match` 的
+        // 语义扩展），并在 `matching_rule`/`rule_verdict` 两处同步，改一次要跑一条
+        // "候选数不翻倍"的回归断言。
         if self.patterns.is_empty() {
             return self.file_category.is_some();
         }
 
         self.patterns.iter().any(|pattern| {
-            test_rule_pattern(pattern, &lower_path) || test_rule_pattern(pattern, &lower_name)
+            if pattern.contains('/') || pattern.contains('\\') {
+                test_rule_pattern(pattern, &lower_path)
+            } else {
+                test_rule_pattern(pattern, &lower_path) || test_rule_pattern(pattern, &lower_name)
+            }
         })
     }
 }
@@ -116,7 +145,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["temp".into(), "tmp".into()],
             risk_level: RiskLevel::Low,
             category: "temporary_files".into(),
-            explanation: "Temporary files — safe to delete, automatically recreated as needed"
+            explanation: "临时文件：可安全清理，需要时会自动重建"
                 .into(),
             safe_to_delete: true,
             name_match: None,
@@ -131,9 +160,15 @@ fn default_rules() -> Vec<RiskRule> {
             ],
             risk_level: RiskLevel::Low,
             category: "browser_cache".into(),
-            explanation: "Browser cache files — safe to delete, will be re-downloaded".into(),
+            explanation: "浏览器缓存：可安全清理，后续使用时会重新下载".into(),
             safe_to_delete: true,
-            name_match: Some("/cache".into()),
+            // 这里原本是 `Some("cache")`：会把**任何**名字里带 cache 的目录
+            // （`ccache`、`notacache`）都抢过来标成"浏览器缓存" —— 语义错误。
+            // 而 `matching_rule` 用 `find()` 取第一条命中规则，`browser-cache` 排第 2，
+            // 于是 `ccache` 会被它遮蔽掉真正的归属。
+            // 现在只靠下面三条浏览器 profile 路径 pattern 命中；
+            // `ccache` / `Cache_Data` 交给 `file-category-dev-cache` 与删除期白名单。
+            name_match: None,
             file_category: None,
         },
         RiskRule {
@@ -141,7 +176,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["nvidia/dxcache".into(), "amd/dxcache".into()],
             risk_level: RiskLevel::Low,
             category: "gpu_cache".into(),
-            explanation: "GPU shader cache — safe to delete, rebuilt on next game launch".into(),
+            explanation: "GPU 着色器缓存：可安全清理，下次启动游戏时自动重建".into(),
             safe_to_delete: true,
             name_match: Some("/dxcache".into()),
             file_category: None,
@@ -151,7 +186,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec![".npm".into(), "npm-cache".into()],
             risk_level: RiskLevel::Low,
             category: "developer_cache".into(),
-            explanation: "npm package cache — safe to delete, re-downloaded on next install".into(),
+            explanation: "npm 包缓存：可安全清理，下次安装依赖时重新下载".into(),
             safe_to_delete: true,
             name_match: Some("npm-cache".into()),
             file_category: None,
@@ -161,7 +196,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["pip/cache".into(), ".cache/pip".into()],
             risk_level: RiskLevel::Low,
             category: "developer_cache".into(),
-            explanation: "pip package cache — safe to delete, re-downloaded on next install".into(),
+            explanation: "pip 包缓存：可安全清理，下次安装依赖时重新下载".into(),
             safe_to_delete: true,
             name_match: Some("pip".into()),
             file_category: None,
@@ -171,7 +206,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec![".cargo/registry".into(), ".cargo/git".into()],
             risk_level: RiskLevel::Low,
             category: "developer_cache".into(),
-            explanation: "Cargo registry cache — safe to delete, re-downloaded on next build"
+            explanation: "Cargo 注册表缓存：可安全清理，下次构建时重新下载"
                 .into(),
             safe_to_delete: true,
             name_match: Some(".cargo".into()),
@@ -182,7 +217,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["deliveryoptimization".into()],
             risk_level: RiskLevel::Low,
             category: "windows_cache".into(),
-            explanation: "Windows Delivery Optimization files — safe to delete".into(),
+            explanation: "Windows 传递优化文件：可安全清理".into(),
             safe_to_delete: true,
             name_match: Some("deliveryoptimization".into()),
             file_category: None,
@@ -192,40 +227,37 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["$recycle.bin".into()],
             risk_level: RiskLevel::Low,
             category: "recycle_bin".into(),
-            explanation: "Recycle Bin contents — already marked for deletion by user".into(),
+            explanation: "回收站内容：其中的文件已由用户标记为删除".into(),
             safe_to_delete: true,
             name_match: Some("$recycle.bin".into()),
             file_category: None,
         },
         RiskRule {
             id: "file-category-dev-cache".into(),
-            patterns: vec![],
+            patterns: vec!["/.cache".into(), "/.pytest_cache".into(), "/.mypy_cache".into(), "/.ruff_cache".into()],
             risk_level: RiskLevel::Low,
             category: "developer_cache".into(),
-            explanation: "Stage 3 classifier identified developer cache content".into(),
+            explanation: "开发工具缓存：由分类器或路径识别，可按需清理".into(),
             safe_to_delete: true,
             name_match: None,
             file_category: Some("dev_cache".into()),
         },
         RiskRule {
             id: "file-category-build".into(),
-            patterns: vec![],
+            patterns: vec!["/cmakefiles".into(), "/debug".into(), "/release".into(), "/.ninja".into()],
             risk_level: RiskLevel::Medium,
             category: "build_output".into(),
-            explanation: "Stage 3 classifier identified build output; review before deleting"
-                .into(),
+            explanation: "构建产物：由分类器或路径识别，清理前请确认项目未在使用".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: Some("build".into()),
         },
         RiskRule {
             id: "file-category-dependency".into(),
-            patterns: vec![],
+            patterns: vec!["/.venv".into(), "/site-packages".into(), "/.m2/repository".into(), "/.cargo/registry".into()],
             risk_level: RiskLevel::Medium,
             category: "dependency_cache".into(),
-            explanation:
-                "Stage 3 classifier identified dependency content; review active projects first"
-                    .into(),
+            explanation: "依赖内容：由分类器或路径识别，清理前请确认没有活跃项目依赖".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: Some("dependency".into()),
@@ -235,7 +267,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["downloads".into(), "download".into()],
             risk_level: RiskLevel::Medium,
             category: "downloads".into(),
-            explanation: "Downloads folder — review contents before deleting".into(),
+            explanation: "下载目录：清理前请检查其中文件".into(),
             safe_to_delete: false,
             name_match: Some("downloads".into()),
             file_category: None,
@@ -245,7 +277,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["/logs".into(), "\\logs".into(), "logs".into()],
             risk_level: RiskLevel::Medium,
             category: "log_files".into(),
-            explanation: "Log files — review before deleting, may be needed for debugging".into(),
+            explanation: "日志文件：清理前请确认不再需要用于排障".into(),
             safe_to_delete: false,
             name_match: Some("log".into()),
             file_category: None,
@@ -255,7 +287,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["winsxs".into()],
             risk_level: RiskLevel::Medium,
             category: "windows_components".into(),
-            explanation: "Windows component store — use DISM cleanup, not manual deletion".into(),
+            explanation: "Windows 组件存储：请使用 DISM 清理，不要手动删除".into(),
             safe_to_delete: false,
             name_match: Some("winsxs".into()),
             file_category: None,
@@ -265,7 +297,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["windows/installer".into()],
             risk_level: RiskLevel::High,
             category: "system_installer".into(),
-            explanation: "Windows Installer database — DO NOT DELETE, required for uninstalls"
+            explanation: "Windows Installer 数据库：禁止删除，卸载软件仍需使用"
                 .into(),
             safe_to_delete: false,
             name_match: Some("installer".into()),
@@ -276,7 +308,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["windows/system32".into(), "windows/syswow64".into()],
             risk_level: RiskLevel::High,
             category: "system_critical".into(),
-            explanation: "Windows system directory — NEVER delete, OS will break".into(),
+            explanation: "Windows 系统目录：禁止删除，否则操作系统会损坏".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: None,
@@ -286,7 +318,7 @@ fn default_rules() -> Vec<RiskRule> {
             patterns: vec!["program files (x86)".into(), "program files".into()],
             risk_level: RiskLevel::High,
             category: "installed_applications".into(),
-            explanation: "Installed applications — only remove via Settings > Apps".into(),
+            explanation: "已安装应用：仅通过系统“设置 > 应用”卸载".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: None,
@@ -300,17 +332,21 @@ fn default_rules() -> Vec<RiskRule> {
             ],
             risk_level: RiskLevel::High,
             category: "chat_user_data".into(),
-            explanation: "Chat application user data — contains personal files and history".into(),
+            explanation: "聊天应用用户数据：包含个人文件和历史记录，禁止清理".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: None,
         },
         RiskRule {
             id: "appdata-config".into(),
-            patterns: vec!["appdata/roaming".into(), "appdata/local".into()],
+            // 只保护 Roaming（真正的用户配置）；**不**保护 AppData\Local：
+            // Local 下面有 Temp、各类 Cache 这些合法清理目标，整片禁删会误杀
+            // （实测把 `AppData\Local\Temp\test` 判成"高危禁删"，打挂了 cleaner 的取消用例）。
+            // Local 里真正需要保护的目录本来就不在删除白名单里，会被硬红线挡住。
+            patterns: vec!["appdata/roaming".into()],
             risk_level: RiskLevel::High,
             category: "user_config".into(),
-            explanation: "Application configuration — contains user settings and data".into(),
+            explanation: "应用配置目录：包含用户设置和数据，禁止清理".into(),
             safe_to_delete: false,
             name_match: None,
             file_category: None,
@@ -399,7 +435,7 @@ fn match_rule(dir: &DirInfo, rules: &[RiskRule]) -> (RiskLevel, String, String, 
         return (
             RiskLevel::Medium,
             "developer_project".into(),
-            "Active developer project detected — contains .git or package files".into(),
+            "检测到活跃开发项目：包含 .git 或项目清单，禁止自动清理".into(),
             false,
         );
     }
@@ -419,7 +455,7 @@ fn match_rule(dir: &DirInfo, rules: &[RiskRule]) -> (RiskLevel, String, String, 
     (
         RiskLevel::Medium,
         "unknown".into(),
-        "Unknown directory — review before taking action".into(),
+        "未知目录：操作前请人工检查".into(),
         false,
     )
 }
@@ -508,7 +544,35 @@ pub fn risk_level_from_str(value: &str) -> Option<RiskLevel> {
 }
 
 pub fn built_in_rules() -> Vec<RiskRule> {
-    default_rules()
+    let mut rules = default_rules();
+
+    // 「可重建缓存」规则：认领 `pathguard` 白名单里的那些末段名字。
+    //
+    // 为什么需要它：`judge()` 有一条"一条规则都没命中 = 我们不了解它 = 不许删"。
+    // 白名单（`is_path_allowed`）认得 `ccache` / `Cache_Data` / `Code Cache` …，
+    // 但规则表一条都不认识 → 这些目录全被判禁删（实测：13 个白名单名字里 12 个
+    // `allowed_any = false`）。白名单和规则表是同一份知识的两个消费者，
+    // 所以名字表**只有一份**，就放在 `pathguard`，这里只做引用。
+    //
+    // 必须**追加在最后**：`matching_rule` 用 `find()` 取第一条命中，
+    // 放末尾它就只能"填空"，永远不会遮蔽已有的具体规则。
+    let mut patterns: Vec<String> = crate::cleaner::REBUILDABLE_CACHE_NAMES
+        .iter()
+        .map(|name| (*name).to_string())
+        .collect();
+    patterns.push(crate::cleaner::REBUILDABLE_CACHE_LOOSE_NAME.to_string());
+    rules.push(RiskRule {
+        id: "rebuildable-cache".into(),
+        patterns,
+        risk_level: RiskLevel::Low,
+        category: "developer_cache".into(),
+        explanation: "可重建的应用/编译缓存：清理后程序会按需重建".into(),
+        safe_to_delete: true,
+        name_match: None,
+        file_category: None,
+    });
+
+    rules
 }
 
 #[cfg(test)]
@@ -600,5 +664,70 @@ mod tests {
 
         let parsed: RiskLevel = serde_json::from_str(r#""high""#).unwrap();
         assert_eq!(parsed, RiskLevel::High);
+    }
+
+    // ── matches() 语义钉子（#59）──────────────────────────────
+    //
+    // 之前有人为了"让带分隔符 pattern 生效"，顺手把**纯词** pattern 的 path 匹配
+    // 一起取消了 —— 于是 `D://Temp//subdir` 这种"关键词只在祖先目录名里"的目录
+    // 不再命中 `temp-files`，而这类目录根本量不出来（不进候选的样本看不见）。
+    // 这条测试把两种 pattern 的语义分别锁住。
+    fn probe(name: &str, path: &str) -> DirInfo {
+        DirInfo {
+            name: name.into(),
+            path: path.into(),
+            size_bytes: 0,
+            file_count: 0,
+            dir_count: 0,
+            risk_level: None,
+            is_approximate: false,
+        }
+    }
+
+    #[test]
+    fn matches_semantics_are_pinned() {
+        // ① 带分隔符的 pattern：只能测 path（拿 name 测永远不命中）
+        //    `windows/installer` 命中的是 path，name 只是 installer
+        let rule = RiskRule {
+            id: "pin-sep".into(),
+            patterns: vec!["windows/installer".into()],
+            risk_level: RiskLevel::High,
+            category: "system_installer".into(),
+            explanation: "pin".into(),
+            safe_to_delete: false,
+            name_match: None,
+            file_category: None,
+        };
+        assert!(
+            rule.matches(&probe("Installer", r"C:/Windows/Installer")),
+            "带分隔符 pattern 必须按 path 命中"
+        );
+        // name 里含 installer，但 path 不含 `windows/installer` → 必须不命中
+        assert!(
+            !rule.matches(&probe("installer", r"D:/tools/installer")),
+            "带分隔符 pattern 不能靠 name 命中"
+        );
+
+        // ② 纯词 pattern：name 命中 → true
+        let temp_rule = RiskRule {
+            id: "pin-word".into(),
+            patterns: vec!["temp".into(), "tmp".into()],
+            risk_level: RiskLevel::Low,
+            category: "temporary_files".into(),
+            explanation: "pin".into(),
+            safe_to_delete: true,
+            name_match: None,
+            file_category: None,
+        };
+        assert!(temp_rule.matches(&probe("Temp", r"D:/Temp")));
+
+        // ③ 纯词 pattern：name 不命中、但 path 含 \temp\ → 必须 true（关键回归点）
+        assert!(
+            temp_rule.matches(&probe("subdir", r"D:/Temp/subdir")),
+            "纯词 pattern 必须保留 path 匹配：关键词只在祖先目录名里也要命中"
+        );
+
+        // ④ 完全不相关 → false
+        assert!(!temp_rule.matches(&probe("photos", r"D:/photos/2024")));
     }
 }

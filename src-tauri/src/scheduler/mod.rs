@@ -5,7 +5,6 @@ use crate::{risk, scanner};
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
 
 pub const AUTO_CLEANUP_COMPLETE_EVENT: &str = "auto-cleanup-complete";
 pub const AUTO_CLEANUP_SCHEDULED_EVENT: &str = "auto-cleanup-scheduled";
@@ -119,7 +118,7 @@ pub fn get_auto_cleanup_history() -> Result<Vec<db::AutoCleanupReport>, String> 
 }
 
 pub fn apply_auto_cleanup_settings(
-    app: &AppHandle,
+    emitter: &crate::events::Emitter,
     settings: &db::AppSettings,
 ) -> Result<(), String> {
     stop_auto_cleanup_scheduler()?;
@@ -137,16 +136,21 @@ pub fn apply_auto_cleanup_settings(
         title: "Auto-cleanup schedule updated".into(),
         message: status.message.clone(),
     });
-    let _ = app.emit(AUTO_CLEANUP_SCHEDULED_EVENT, &status);
+    emitter(
+        AUTO_CLEANUP_SCHEDULED_EVENT,
+        serde_json::to_value(&status).unwrap_or(serde_json::Value::Null),
+    );
 
     if config.enabled {
-        start_auto_cleanup_scheduler(app)?;
+        start_auto_cleanup_scheduler(emitter)?;
     }
 
     Ok(())
 }
 
-pub fn run_auto_cleanup_now(app: Option<AppHandle>) -> Result<CleanResult, String> {
+pub fn run_auto_cleanup_now(
+    emitter: Option<crate::events::Emitter>,
+) -> Result<CleanResult, String> {
     let settings = db::get_settings().unwrap_or_default();
     let config = AutoCleanupConfig::from(settings);
     set_status(status_from_config(&config, true, "auto-cleanup running")?);
@@ -186,14 +190,19 @@ pub fn run_auto_cleanup_now(app: Option<AppHandle>) -> Result<CleanResult, Strin
     });
     set_status(final_status);
 
-    if let Some(app_handle) = app {
-        let _ = app_handle.emit(AUTO_CLEANUP_COMPLETE_EVENT, &clean_result);
+    if let Some(emitter) = emitter {
+        emitter(
+            AUTO_CLEANUP_COMPLETE_EVENT,
+            serde_json::to_value(&clean_result).unwrap_or(serde_json::Value::Null),
+        );
     }
 
     Ok(clean_result)
 }
 
-pub fn start_auto_cleanup_scheduler(app: &AppHandle) -> Result<String, String> {
+pub fn start_auto_cleanup_scheduler(
+    emitter: &crate::events::Emitter,
+) -> Result<String, String> {
     let settings = db::get_settings().unwrap_or_default();
     let config = AutoCleanupConfig::from(settings);
     if !config.enabled {
@@ -210,7 +219,7 @@ pub fn start_auto_cleanup_scheduler(app: &AppHandle) -> Result<String, String> {
     let cancel = Arc::new(AtomicBool::new(false));
     *guard = Some(cancel.clone());
     let thread_cancel = cancel.clone();
-    let app_handle = app.clone();
+    let emitter = emitter.clone();
 
     std::thread::Builder::new()
         .name("diskpulse-auto-cleanup".into())
@@ -231,7 +240,10 @@ pub fn start_auto_cleanup_scheduler(app: &AppHandle) -> Result<String, String> {
                     break;
                 };
                 set_status(status.clone());
-                let _ = app_handle.emit(AUTO_CLEANUP_SCHEDULED_EVENT, &status);
+                emitter(
+                    AUTO_CLEANUP_SCHEDULED_EVENT,
+                    serde_json::to_value(&status).unwrap_or(serde_json::Value::Null),
+                );
 
                 let Some(next_run_ms) = status.next_run_epoch_ms else {
                     break;
@@ -243,7 +255,7 @@ pub fn start_auto_cleanup_scheduler(app: &AppHandle) -> Result<String, String> {
                     break;
                 }
 
-                let _ = run_auto_cleanup_now(Some(app_handle.clone()));
+                let _ = run_auto_cleanup_now(Some(emitter.clone()));
             }
 
             finish_scheduler_token(&thread_cancel);

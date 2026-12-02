@@ -1,0 +1,447 @@
+/*
+ * DiskPulse · 深色极光主题（Aurora Dark for Qt Widgets）
+ *
+ * 设计约束（Qt QSS 的硬限制，不要在评审时提"加个阴影/毛玻璃"）：
+ *   ✗ box-shadow      → 用「1px 亮边 + 四层明度」造纵深
+ *   ✗ backdrop-filter → 玻璃拟态不做，改纯色分层
+ *   ✗ transition      → Qt 无过渡动画，靠 hover/selected 的状态色区分
+ *   ✗ letter-spacing  → QSS 无此属性，表头字距需 QFont::setLetterSpacing（见 theme.h）
+ *
+ * 令牌来源：React 版 src/index.css 的 :root[data-theme="dark"]
+ *   bg        #06080d      surface   #0c1019     elevated  #111827
+ *   border    #1e293b      border-2  #131c2b
+ *   text-1    #e2e8f0      text-2    #94a3b8     text-3    #64748b
+ *   accent    #6366f1      accent-lt #818cf8     cyan      #06b6d4
+ *   success   #10b981      warn      #f59e0b     danger    #ef4444
+ *
+ * 用法：qApp->setStyleSheet(Theme::stylesheet());   // 见 theme.cpp
+ */
+
+/* ============================ 基础 ============================ */
+QWidget {
+    background-color: #06080d;
+    color: #e2e8f0;
+    font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
+    font-size: 13px;
+}
+
+QMainWindow, QDialog {
+    background-color: #06080d;
+}
+
+QToolTip {
+    background-color: #111827;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 12px;
+}
+
+/* 关键：上面的 QWidget 底色会连带刷到 QLabel 上。
+   不显式置透明的话，每张卡片里的文字背后都会出现一块比卡片更深/更浅的方块，
+   看起来像"文字带黑框"，整体脏。所有标签默认透明，需要底色的（胶囊/徽标）单独覆盖。 */
+QLabel {
+    background-color: transparent;
+    border: none;
+}
+
+/* ======================== 侧栏导航 ======================== */
+QListWidget#Nav {
+    background-color: #080b12;
+    border: none;
+    border-right: 1px solid #1e293b;
+    padding: 8px 0;
+    outline: none;
+}
+
+QListWidget#Nav::item {
+    color: #94a3b8;
+    padding: 8px 14px;
+    border-left: 3px solid transparent;
+    background-color: transparent;
+}
+
+QListWidget#Nav::item:hover {
+    color: #e2e8f0;
+    background-color: rgba(99, 102, 241, 8%);
+}
+
+QListWidget#Nav::item:selected {
+    color: #e2e8f0;
+    background-color: rgba(99, 102, 241, 12%);
+    border-left: 3px solid #6366f1;
+}
+
+/* ======================== 顶栏 / 底栏 ======================== */
+QWidget#TopBar {
+    background-color: #0c1019;
+    border-bottom: 1px solid #1e293b;
+}
+
+QWidget#StatusBar {
+    background-color: #0c1019;
+    border-top: 1px solid #1e293b;
+}
+
+QLabel#AppTitle {
+    font-size: 14px;
+    font-weight: 500;
+    color: #e2e8f0;
+}
+
+QLabel#AppVersion {
+    font-size: 11px;
+    color: #64748b;
+}
+
+QLabel#Muted  { color: #94a3b8; font-size: 12px; }
+QLabel#Subtle { color: #64748b; font-size: 11px; }
+
+/* 卡片内的小节标题（如"目录"） */
+QLabel#Section {
+    font-size: 13px;
+    font-weight: 500;
+    color: #e2e8f0;
+    padding: 2px 0;
+}
+
+/* 指标大数字：等宽 + 负字距，数据页的"工程感"全靠它 */
+QLabel#MetricValue {
+    font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 20px;
+    font-weight: 500;
+    color: #e2e8f0;
+}
+QLabel#MetricUnit  { font-size: 12px; color: #94a3b8; }
+QLabel#MetricLabel { font-size: 11px; color: #64748b; }
+QLabel#MetricOK    { font-size: 11px; color: #10b981; }
+QLabel#MetricWarn  { font-size: 11px; color: #f59e0b; }
+QLabel#MetricDanger{ font-size: 11px; color: #ef4444; }
+QLabel#MetricCyan  { font-size: 11px; color: #06b6d4; }
+
+/* ======================== 卡片 ======================== */
+QFrame#Card {
+    background-color: #0c1019;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+
+/* 强调卡：左侧 3px 竖条，用于"当前盘"这类主卡片 */
+QFrame#CardAccent {
+    background-color: #0c1019;
+    border: 1px solid #1e293b;
+    border-left: 3px solid #6366f1;
+    border-radius: 10px;
+}
+
+QFrame#CardFlat {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+}
+
+QFrame#Divider {
+    background-color: #1e293b;
+    max-height: 1px;
+    border: none;
+}
+
+/* ======================== 按钮 ======================== */
+QPushButton {
+    background-color: #111827;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 6px 14px;
+    font-size: 12px;
+    min-height: 18px;
+}
+
+QPushButton:hover {
+    background-color: #1a2333;
+    border-color: #334155;
+}
+
+QPushButton:pressed {
+    background-color: #0c1019;
+}
+
+QPushButton:disabled {
+    color: #475569;
+    background-color: #0c1019;
+    border-color: #17202f;
+}
+
+/* 主按钮：唯一允许用渐变的地方之一（135° 靛蓝→青，取自 React 的 accent 渐变） */
+QPushButton[variant="primary"] {
+    background-color: #6366f1;
+    color: #ffffff;
+    border: 1px solid #818cf8;
+    font-weight: 500;
+}
+
+QPushButton[variant="primary"]:hover  { background-color: #7c7ff5; }
+QPushButton[variant="primary"]:pressed { background-color: #4f46e5; }
+QPushButton[variant="primary"]:disabled {
+    background-color: #1e293b;
+    color: #475569;
+    border-color: #1e293b;
+}
+
+QPushButton[variant="ghost"] {
+    background-color: transparent;
+    border: 1px solid transparent;
+    color: #94a3b8;
+}
+QPushButton[variant="ghost"]:hover {
+    color: #e2e8f0;
+    background-color: rgba(255, 255, 255, 4%);
+}
+
+QPushButton[variant="danger"] {
+    background-color: rgba(239, 68, 68, 12%);
+    color: #ef4444;
+    border: 1px solid rgba(239, 68, 68, 35%);
+}
+QPushButton[variant="danger"]:hover { background-color: rgba(239, 68, 68, 20%); }
+
+/* ======================== 输入类 ======================== */
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox {
+    background-color: #0c1019;
+    color: #e2e8f0;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    padding: 5px 9px;
+    font-size: 12px;
+    min-height: 18px;
+    selection-background-color: #6366f1;
+    selection-color: #ffffff;
+}
+
+QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus {
+    border-color: #6366f1;
+}
+
+QLineEdit:disabled, QComboBox:disabled {
+    color: #475569;
+    background-color: #080b12;
+}
+
+QComboBox::drop-down {
+    border: none;
+    width: 22px;
+}
+
+QComboBox QAbstractItemView {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 6px;
+    selection-background-color: rgba(99, 102, 241, 20%);
+    selection-color: #e2e8f0;
+    outline: none;
+}
+
+QCheckBox, QRadioButton {
+    color: #e2e8f0;
+    font-size: 12px;
+    spacing: 7px;
+}
+
+QCheckBox::indicator {
+    width: 15px;
+    height: 15px;
+    border: 1px solid #334155;
+    border-radius: 4px;
+    background-color: #0c1019;
+}
+
+QCheckBox::indicator:checked {
+    background-color: #6366f1;
+    border-color: #818cf8;
+}
+
+/* ======================== 进度条 ======================== */
+QProgressBar {
+    background-color: #111827;
+    border: none;
+    border-radius: 2px;
+    height: 4px;
+    text-align: center;
+    color: transparent;
+}
+
+QProgressBar::chunk {
+    background-color: #6366f1;
+    border-radius: 2px;
+}
+
+/* 扫描中的进度条用青色，与"空闲"区分开 */
+QProgressBar[state="running"]::chunk { background-color: #06b6d4; }
+QProgressBar[state="done"]::chunk    { background-color: #10b981; }
+QProgressBar[state="error"]::chunk   { background-color: #ef4444; }
+
+/* ======================== 表格 ======================== */
+QTableView {
+    background-color: #0c1019;
+    alternate-background-color: #0a0e16;
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    gridline-color: transparent;
+    color: #e2e8f0;
+    font-size: 12px;
+    selection-background-color: rgba(99, 102, 241, 18%);
+    selection-color: #e2e8f0;
+    outline: none;
+}
+
+QTableView::item {
+    padding: 5px 8px;
+    border-bottom: 1px solid #131c2b;
+}
+
+QTableView::item:hover {
+    background-color: rgba(255, 255, 255, 2.5%);
+}
+
+QHeaderView { background-color: transparent; }
+
+QHeaderView::section {
+    background-color: #111827;
+    color: #64748b;
+    border: none;
+    border-bottom: 1px solid #1e293b;
+    padding: 7px 8px;
+    font-size: 11px;
+    font-weight: 400;
+}
+
+QTableCornerButton::section {
+    background-color: #111827;
+    border: none;
+}
+
+/* 表格嵌在 Card 里时去掉自身边框，否则与卡片外框叠成"双层框" */
+QFrame#Card QTableView {
+    border: none;
+    border-radius: 0;
+}
+
+/* ======================== 滚动条 ======================== */
+QScrollBar:vertical {
+    background: transparent;
+    width: 9px;
+    margin: 0;
+}
+QScrollBar::handle:vertical {
+    background: #1e293b;
+    border-radius: 5px;
+    min-height: 28px;
+}
+QScrollBar::handle:vertical:hover { background: #334155; }
+
+QScrollBar:horizontal {
+    background: transparent;
+    height: 9px;
+    margin: 0;
+}
+QScrollBar::handle:horizontal {
+    background: #1e293b;
+    border-radius: 5px;
+    min-width: 28px;
+}
+QScrollBar::handle:horizontal:hover { background: #334155; }
+
+QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; border: none; }
+QScrollBar::add-page, QScrollBar::sub-page { background: transparent; }
+
+/* ======================== Tab / 菜单 ======================== */
+QTabWidget::pane {
+    border: 1px solid #1e293b;
+    border-radius: 10px;
+    background-color: #0c1019;
+    top: -1px;
+}
+
+QTabBar::tab {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-bottom: 2px solid transparent;
+    padding: 7px 14px;
+    font-size: 12px;
+}
+
+QTabBar::tab:hover { color: #e2e8f0; }
+
+QTabBar::tab:selected {
+    color: #e2e8f0;
+    border-bottom: 2px solid #6366f1;
+}
+
+QMenu {
+    background-color: #111827;
+    border: 1px solid #1e293b;
+    border-radius: 8px;
+    padding: 5px;
+}
+
+QMenu::item {
+    color: #e2e8f0;
+    font-size: 12px;
+    padding: 6px 18px;
+    border-radius: 5px;
+}
+
+QMenu::item:selected { background-color: rgba(99, 102, 241, 20%); }
+
+QMenu::separator {
+    height: 1px;
+    background-color: #1e293b;
+    margin: 4px 8px;
+}
+
+/* ======================== 徽标 / 状态胶囊 ======================== */
+/* 用 objectName 区分语义；胶囊形（999px 圆角）在 Qt 里用固定 999px 也可 */
+QLabel#PillOK {
+    background-color: rgba(16, 185, 129, 10%);
+    color: #10b981;
+    border: 1px solid rgba(16, 185, 129, 30%);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+}
+
+QLabel#PillWarn {
+    background-color: rgba(245, 158, 11, 10%);
+    color: #f59e0b;
+    border: 1px solid rgba(245, 158, 11, 30%);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+}
+
+QLabel#PillDanger {
+    background-color: rgba(239, 68, 68, 10%);
+    color: #ef4444;
+    border: 1px solid rgba(239, 68, 68, 30%);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+}
+
+QLabel#PillInfo {
+    background-color: rgba(6, 182, 212, 10%);
+    color: #06b6d4;
+    border: 1px solid rgba(6, 182, 212, 30%);
+    border-radius: 10px;
+    padding: 2px 9px;
+    font-size: 11px;
+}
+
+/* ======================== 分隔器 ======================== */
+QSplitter::handle {
+    background-color: #1e293b;
+}
+QSplitter::handle:horizontal { width: 1px; }
+QSplitter::handle:vertical   { height: 1px; }

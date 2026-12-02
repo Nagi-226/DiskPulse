@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::AppHandle;
 
 pub const DISK_SPACE_ALERT: &str = "disk-space-alert";
 
@@ -122,6 +122,17 @@ fn check_sudden_growth(
 }
 
 pub fn start_alert_monitor(app: &AppHandle) -> Result<String, String> {
+    start_alert_monitor_inner(Some(app.clone()), crate::events::from_app(app))
+}
+
+pub fn start_alert_monitor_with(emitter: &crate::events::Emitter) -> Result<String, String> {
+    start_alert_monitor_inner(None, emitter.clone())
+}
+
+fn start_alert_monitor_inner(
+    app: Option<AppHandle>,
+    emitter: crate::events::Emitter,
+) -> Result<String, String> {
     let settings = crate::db::get_settings().unwrap_or_default();
     let config = AlertConfig {
         enabled: settings.alert_enabled,
@@ -152,7 +163,6 @@ pub fn start_alert_monitor(app: &AppHandle) -> Result<String, String> {
     *guard = Some(cancel.clone());
 
     let drive = settings.default_drive;
-    let app_handle = app.clone();
 
     std::thread::Builder::new()
         .name("diskpulse-alert".into())
@@ -196,7 +206,19 @@ pub fn start_alert_monitor(app: &AppHandle) -> Result<String, String> {
                     };
 
                     if now.saturating_sub(last_notification_time) >= min_notification_interval_ms {
-                        send_notification(&app_handle, &drive, &msg, free, total, usage_pct, now);
+                        send_notification(
+                            app.as_ref(),
+                            &emitter,
+                            DiskSpaceAlertPayload {
+                                alert_type: "low_space".into(),
+                                drive_letter: drive.clone(),
+                                message: msg,
+                                free_bytes: free,
+                                total_bytes: total,
+                                usage_percent: usage_pct,
+                                timestamp_ms: now,
+                            },
+                        );
                         last_notification_time = now;
                     }
                 }
@@ -214,7 +236,19 @@ pub fn start_alert_monitor(app: &AppHandle) -> Result<String, String> {
                             );
 
                             if now.saturating_sub(last_notification_time) >= min_notification_interval_ms {
-                                send_notification(&app_handle, &drive, &msg, free, total, usage_pct, now);
+                                send_notification(
+                            app.as_ref(),
+                            &emitter,
+                            DiskSpaceAlertPayload {
+                                alert_type: "low_space".into(),
+                                drive_letter: drive.clone(),
+                                message: msg,
+                                free_bytes: free,
+                                total_bytes: total,
+                                usage_percent: usage_pct,
+                                timestamp_ms: now,
+                            },
+                        );
                                 last_notification_time = now;
                             }
                         }
@@ -243,38 +277,30 @@ pub fn stop_alert_monitor() -> Result<String, String> {
 }
 
 fn send_notification(
-    app: &AppHandle,
-    drive: &str,
-    message: &str,
-    free: u64,
-    total: u64,
-    usage_pct: f64,
-    timestamp: u64,
+    app: Option<&AppHandle>,
+    emitter: &crate::events::Emitter,
+    payload: DiskSpaceAlertPayload,
 ) {
     use tauri_plugin_notification::NotificationExt;
 
-    let _ = app
-        .notification()
-        .builder()
-        .title("DiskPulse — Low Disk Space")
-        .body(message)
-        .show();
+    if let Some(app) = app {
+        let _ = app
+            .notification()
+            .builder()
+            .title("DiskPulse — Low Disk Space")
+            .body(&payload.message)
+            .show();
+    }
     let _ = crate::db::save_notification(&crate::db::NotificationInput {
         notification_type: "disk-space-alert".into(),
-        title: format!("Low disk space on {}:", drive),
-        message: message.to_string(),
+        title: format!("Low disk space on {}:", payload.drive_letter),
+        message: payload.message.clone(),
     });
 
-    let payload = DiskSpaceAlertPayload {
-        alert_type: "low_space".into(),
-        drive_letter: drive.to_string(),
-        message: message.to_string(),
-        free_bytes: free,
-        total_bytes: total,
-        usage_percent: usage_pct,
-        timestamp_ms: timestamp,
-    };
-    let _ = app.emit(DISK_SPACE_ALERT, payload);
+    emitter(
+        DISK_SPACE_ALERT,
+        serde_json::to_value(payload).unwrap_or(serde_json::Value::Null),
+    );
 }
 
 fn format_bytes(bytes: u64) -> String {

@@ -1,10 +1,11 @@
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -44,6 +45,7 @@ struct WebDashboardState {
 struct HttpRequest {
     method: String,
     path: String,
+    headers: Vec<(String, String)>,
     body: String,
 }
 
@@ -60,6 +62,28 @@ struct WebCommandResponse {
     ok: bool,
     payload: serde_json::Value,
     error: Option<String>,
+}
+
+static DESKTOP_SECRET: OnceLock<String> = OnceLock::new();
+static EVENTS: OnceLock<Mutex<VecDeque<(u64, String, serde_json::Value)>>> = OnceLock::new();
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn events() -> &'static Mutex<VecDeque<(u64, String, serde_json::Value)>> {
+    EVENTS.get_or_init(|| Mutex::new(VecDeque::with_capacity(512)))
+}
+
+pub fn push_event(kind: &str, payload: serde_json::Value) {
+    let seq = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut queue) = events().lock() {
+        if queue.len() >= 512 {
+            queue.pop_front();
+        }
+        queue.push_back((seq, kind.to_string(), payload));
+    }
+}
+
+pub fn set_desktop_secret(secret: String) {
+    let _ = DESKTOP_SECRET.set(secret);
 }
 
 fn state() -> &'static Mutex<WebDashboardState> {
@@ -199,16 +223,28 @@ fn web_only_read_only_commands() -> &'static [&'static str] {
 fn run_web_server(listener: TcpListener, stop: Arc<AtomicBool>) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _addr)) => handle_connection(stream),
+            Ok((stream, _addr)) => {
+                thread::spawn(move || handle_connection(stream));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
             }
-            Err(_) => break,
+            Err(_) => {
+                thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         }
     }
 }
 
 fn handle_connection(mut stream: TcpStream) {
+    // ⚠️ 必须显式恢复阻塞模式。
+    // 监听器是 set_nonblocking(true)（见 start() 里），accept() 得到的连接会继承非阻塞标志；
+    // 而非阻塞 socket 上 SO_RCVTIMEO 不生效，read() 在数据到达前立刻返回 WouldBlock，
+    // read_http_request 会把它当成"请求读完"而带着空 data 进入解析，
+    // 于是必然返回 400 "Missing HTTP headers"。
+    // 现象：curl 偶尔成功（数据抢在 read 之前到达），Qt/QNAM 稳定失败。
+    let _ = stream.set_nonblocking(false);
     let response = match read_http_request(&mut stream) {
         Ok(request) => route_request(request),
         Err(error) => json_response(
@@ -252,9 +288,19 @@ fn route_request(request: HttpRequest) -> HttpResponse {
         );
     }
 
+    if request.method == "GET" && clean_path == "/desktop/events" {
+        return handle_desktop_events(&request);
+    }
+
     if request.method == "POST" {
         if let Some(command) = clean_path.strip_prefix("/api/cmd/") {
             return handle_api_command(command, &request.body);
+        }
+    }
+
+    if request.method == "POST" {
+        if let Some(command) = clean_path.strip_prefix("/desktop/cmd/") {
+            return handle_desktop_command(command, &request);
         }
     }
 
@@ -269,40 +315,496 @@ fn route_request(request: HttpRequest) -> HttpResponse {
     )
 }
 
+fn parse_payload(body: &str) -> Result<serde_json::Value, WebCommandResponse> {
+    if body.trim().is_empty() {
+        return Ok(serde_json::Value::Object(Default::default()));
+    }
+    serde_json::from_str::<serde_json::Value>(body).map_err(|error| WebCommandResponse {
+        id: "web-dashboard".into(),
+        ok: false,
+        payload: serde_json::Value::Null,
+        error: Some(format!("Invalid command payload: {error}")),
+    })
+}
+
 fn handle_api_command(encoded_command: &str, body: &str) -> HttpResponse {
     let command = percent_decode(encoded_command);
-    let payload = if body.trim().is_empty() {
-        serde_json::Value::Object(Default::default())
-    } else {
-        match serde_json::from_str::<serde_json::Value>(body) {
-            Ok(value) => value,
-            Err(error) => {
-                return command_response(WebCommandResponse {
-                    id: "web-dashboard".into(),
-                    ok: false,
-                    payload: serde_json::Value::Null,
-                    error: Some(format!("Invalid command payload: {error}")),
-                })
-            }
-        }
+    let payload = match parse_payload(body) {
+        Ok(payload) => payload,
+        Err(response) => return command_response(response),
     };
 
     command_response(handle_web_command(&command, payload))
 }
 
-fn handle_web_command(command: &str, payload: serde_json::Value) -> WebCommandResponse {
+fn forbidden(message: &str) -> HttpResponse {
+    command_response(WebCommandResponse {
+        id: "web-dashboard".into(),
+        ok: false,
+        payload: serde_json::Value::Null,
+        error: Some(message.into()),
+    })
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for i in 0..a.len() {
+        diff |= a[i] ^ b[i];
+    }
+    diff == 0
+}
+
+fn desktop_authorized(request: &HttpRequest) -> bool {
+    let Some(expected) = DESKTOP_SECRET.get() else {
+        return false;
+    };
+    let token = request
+        .headers
+        .iter()
+        .find(|(key, _)| key == "x-diskpulse-session")
+        .map(|(_, value)| value.as_str())
+        .unwrap_or("");
+    ct_eq(token.as_bytes(), expected.as_bytes())
+}
+
+fn handle_desktop_command(encoded_command: &str, request: &HttpRequest) -> HttpResponse {
+    if !desktop_authorized(request) {
+        return forbidden("desktop channel disabled");
+    }
+
+    let command = percent_decode(encoded_command);
+    let payload = match parse_payload(&request.body) {
+        Ok(payload) => payload,
+        Err(response) => return command_response(response),
+    };
+    command_response(handle_command(&command, payload, true))
+}
+
+fn handle_desktop_events(request: &HttpRequest) -> HttpResponse {
+    if !desktop_authorized(request) {
+        return forbidden("desktop channel disabled");
+    }
+    let since = request
+        .path
+        .split_once('?')
+        .and_then(|(_, query)| {
+            query.split('&').find_map(|part| part.strip_prefix("since="))
+        })
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(0);
+    let next = EVENT_SEQ.load(Ordering::Relaxed).saturating_sub(1);
+    let payload = match events().lock() {
+        Ok(queue) => {
+            let items: Vec<serde_json::Value> = queue
+                .iter()
+                .filter(|(seq, _, _)| *seq > since)
+                .map(|(seq, kind, data)| json!({"seq": seq, "kind": kind, "data": data}))
+                .collect();
+            json!({"next": next, "events": items})
+        }
+        Err(error) => return command_response(err("web-dashboard".into(), error.to_string())),
+    };
+    command_response(ok("web-dashboard".into(), payload))
+}
+
+fn desktop_emitter() -> crate::events::Emitter {
+    std::sync::Arc::new(push_event)
+}
+
+fn desktop_dispatch(command: &str, payload: serde_json::Value) -> Option<WebCommandResponse> {
     let id = payload
         .get("id")
         .and_then(|value| value.as_str())
         .unwrap_or("web-dashboard")
         .to_string();
 
-    if !is_web_read_only_command(command) {
+    match command {
+        "start_storage_monitor" => Some(result(
+            id,
+            crate::start_storage_monitor_with(desktop_emitter()),
+        )),
+        "start_fs_watcher" => Some(result(
+            id,
+            crate::start_fs_watcher_with(desktop_emitter()),
+        )),
+        "start_alert_monitor" => {
+            let emitter = desktop_emitter();
+            Some(result(id, crate::alert::start_alert_monitor_with(&emitter)))
+        }
+        "save_settings" => {
+            let settings = match serde_json::from_value::<crate::db::AppSettings>(
+                payload
+                    .get("settings")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null),
+            ) {
+                Ok(settings) => settings,
+                Err(error) => return Some(err(id, format!("Invalid settings payload: {error}"))),
+            };
+            let emitter = desktop_emitter();
+            let save_result = (|| -> Result<(), String> {
+                crate::db::save_settings(&settings)?;
+                crate::scheduler::apply_auto_cleanup_settings(&emitter, &settings)
+            })();
+            Some(result(id, save_result))
+        }
+        "run_auto_cleanup_now" => Some(result(
+            id,
+            crate::scheduler::run_auto_cleanup_now(Some(desktop_emitter())),
+        )),
+        "pair_device" => {
+            let token = string_arg(&payload, "token", "");
+            match crate::hub::pair_device(&token) {
+                Ok(device) => {
+                    desktop_emitter()(
+                        crate::DEVICE_CONNECTED_EVENT,
+                        serde_json::to_value(&device).unwrap_or_default(),
+                    );
+                    Some(ok(id, device))
+                }
+                Err(error) => Some(err(id, error)),
+            }
+        }
+        "unpair_device" => {
+            let device_id = string_arg(&payload, "device_id", "");
+            match crate::hub::unpair_device(&device_id) {
+                Ok(()) => {
+                    desktop_emitter()(
+                        crate::DEVICE_DISCONNECTED_EVENT,
+                        json!({"device_id": device_id}),
+                    );
+                    Some(ok(id, serde_json::Value::Null))
+                }
+                Err(error) => Some(err(id, error)),
+            }
+        }
+        "execute_pre_cleanup" => {
+            let confirmed = payload
+                .get("confirmed")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            if !confirmed {
+                return Some(err(
+                    id,
+                    "Pre-cleanup requires explicit user confirmation".into(),
+                ));
+            }
+            let drive = string_arg(&payload, "drive", "");
+            let items = match crate::recommendations::get_pre_cleanup_candidates(&drive) {
+                Ok(items) => items,
+                Err(error) => return Some(err(id, error)),
+            };
+            let emitter = desktop_emitter();
+            let progress_emitter = emitter.clone();
+            let clean_result = crate::cleaner::clean_items_with_progress(
+                items,
+                None,
+                move |progress| {
+                    progress_emitter(
+                        crate::CLEAN_PROGRESS_EVENT,
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+            );
+            emitter(
+                crate::CLEANUP_COMPLETE_EVENT,
+                serde_json::to_value(&clean_result).unwrap_or_default(),
+            );
+            Some(ok(id, clean_result))
+        }
+        "scan_directory" => {
+            let path = string_arg(&payload, "path", "");
+            let token = crate::begin_scan_token();
+            let scan_result = crate::scanner::scan_directory_with_progress_and_cancel(
+                &path,
+                |progress| {
+                    push_event(
+                        "scan_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "scan_drive" => {
+            let drive = string_arg(&payload, "drive", "");
+            let token = crate::begin_scan_token();
+            let scan_result = crate::scanner::scan_drive_with_progress_and_cancel(
+                &drive,
+                |progress| {
+                    push_event(
+                        "scan_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "scan_drive_dirs" => {
+            let drive = string_arg(&payload, "drive", "");
+            let token = crate::begin_scan_token();
+            let scan_result = crate::scanner::scan_drive_with_progress_and_cancel(
+                &drive,
+                |progress| {
+                    push_event(
+                        "scan_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            )
+            .map(|info| info.top_dirs);
+            crate::finish_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "find_large_files" => {
+            let drive = string_arg(&payload, "drive", "");
+            let min_size = u64_arg(&payload, "minSize", "min_size", 0);
+            let limit = usize_arg(&payload, "limit", 100);
+            let token = crate::begin_large_file_scan_token();
+            let scan_result = crate::scanner::find_large_files_with_progress_and_cancel(
+                &drive,
+                min_size,
+                limit,
+                |progress| {
+                    push_event(
+                        "large_files_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_large_file_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "scan_duplicates" => {
+            let drive = string_arg(&payload, "drive", "");
+            let requested_min = u64_arg(&payload, "minSize", "min_size", 0);
+            let min_size = if requested_min == 0 {
+                crate::db::get_settings()
+                    .map(|settings| settings.duplicate_min_size_bytes)
+                    .unwrap_or_else(|_| crate::db::AppSettings::default().duplicate_min_size_bytes)
+            } else {
+                requested_min
+            };
+            let token = crate::begin_duplicate_scan_token();
+            let scan_result = crate::duplicates::scan_duplicates_with_progress_and_cancel(
+                &drive,
+                min_size,
+                |progress| {
+                    push_event(
+                        "duplicates_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_duplicate_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "analyze_file_aging" => {
+            let drive = string_arg(&payload, "drive", "");
+            let token = crate::begin_aging_scan_token();
+            let scan_result = crate::aging::analyze_file_aging_with_progress_and_cancel(
+                &drive,
+                |progress| {
+                    push_event(
+                        "aging_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_aging_scan_token(&token);
+            Some(result(id, scan_result))
+        }
+        "board_list_ports" => Some(result(id, crate::board_list_ports())),
+        "board_connect" => {
+            let port = string_arg(&payload, "port", "");
+            let baud = u64_arg(&payload, "baud", "baud", 115200) as u32;
+            Some(result(id, crate::board_connect(port, baud)))
+        }
+        "board_get_status" => Some(result(id, crate::board_get_status())),
+        "board_disconnect" => Some(result(id, crate::board_disconnect())),
+        "cancel_scan" => Some(result(id, crate::cancel_scan())),
+        "cancel_large_file_scan" => Some(result(id, crate::cancel_large_file_scan())),
+        "cancel_duplicate_scan" => Some(result(id, crate::cancel_duplicate_scan())),
+        "cancel_aging_scan" => Some(result(id, crate::cancel_aging_scan())),
+        "cancel_fragmentation_scan" => Some(result(id, crate::cancel_fragmentation_scan())),
+        "cancel_cleanup_scan" => Some(result(id, crate::cancel_cleanup_scan())),
+        "clear_notifications" => Some(result(id, crate::clear_notifications())),
+        "connect_relay" => {
+            let url = string_arg(&payload, "url", "");
+            Some(result(id, crate::connect_relay(url)))
+        }
+        "create_custom_rule" => {
+            let name = string_arg(&payload, "name", "");
+            let pattern = string_arg(&payload, "pattern", "");
+            let risk_level = string_arg(&payload, "risk_level", "low");
+            Some(result(
+                id,
+                crate::create_custom_rule(name, pattern, risk_level),
+            ))
+        }
+        "create_pairing_token" => {
+            let device_name = string_arg(&payload, "device_name", "DiskPulse Device");
+            let ttl = u64_arg(&payload, "ttl_seconds", "ttlSeconds", 300);
+            Some(result(id, crate::create_pairing_token(device_name, Some(ttl))))
+        }
+        "delete_custom_rule" => {
+            let rule_id = string_arg(&payload, "rule_id", "");
+            Some(result(id, crate::delete_custom_rule(rule_id)))
+        }
+        "disconnect_relay" => Some(result(id, crate::disconnect_relay())),
+        "export_cleanup_history" => {
+            let format = string_arg(&payload, "format", "json");
+            Some(result(id, crate::export_cleanup_history(format)))
+        }
+        "export_duplicates" => {
+            let drive = string_arg(&payload, "drive", "C");
+            let format = string_arg(&payload, "format", "json");
+            Some(result(id, crate::export_duplicates(drive, format)))
+        }
+        "export_scan_report" => {
+            let drive = string_arg(&payload, "drive", "C");
+            let format = string_arg(&payload, "format", "json");
+            Some(result(id, crate::export_scan_report(drive, format)))
+        }
+        "fine_tune_models" => {
+            let drive = string_arg(&payload, "drive", "C");
+            Some(result(id, crate::fine_tune_models(drive)))
+        }
+        "get_disk_health" => {
+            let drive = string_arg(&payload, "drive", "C");
+            let worker_drive = drive.clone();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(crate::recommendations::get_disk_health(&worker_drive));
+            });
+            match receiver.recv_timeout(Duration::from_secs(5)) {
+                Ok(health_result) => Some(result(id, health_result)),
+                Err(_) => Some(err(
+                    id,
+                    format!("disk_health timeout after 5s (drive={drive})"),
+                )),
+            }
+        }
+        "get_file_meta" => {
+            let path = string_arg(&payload, "path", "");
+            Some(result(id, crate::get_file_meta(path)))
+        }
+        "get_service_status" => Some(result(id, crate::get_service_status())),
+        "get_web_dashboard_status" => Some(ok(id, crate::get_web_dashboard_status())),
+        "install_service" => Some(result(id, crate::install_service())),
+        "mark_notification_read" => {
+            let notification_id = payload.get("id").and_then(|value| value.as_i64()).unwrap_or(0);
+            Some(result(id, crate::mark_notification_read(notification_id)))
+        }
+        "mark_notifications_read" => Some(result(id, crate::mark_notifications_read())),
+        "query_cloud_device" => {
+            let device_id = string_arg(&payload, "device_id", "");
+            let request = match serde_json::from_value::<crate::hub::HubRequest>(
+                payload.get("request").cloned().unwrap_or(serde_json::Value::Null),
+            ) {
+                Ok(request) => request,
+                Err(error) => return Some(err(id, format!("Invalid cloud request: {error}"))),
+            };
+            Some(result(id, crate::query_cloud_device(device_id, request)))
+        }
+        "reset_models" => {
+            let drive = string_arg(&payload, "drive", "C");
+            Some(result(id, crate::reset_models(drive)))
+        }
+        "save_rule_override" => {
+            let rule_id = string_arg(&payload, "rule_id", "");
+            let safe = payload
+                .get("safe_to_delete")
+                .and_then(|value| value.as_bool())
+                .unwrap_or(false);
+            Some(result(id, crate::save_rule_override(rule_id, safe)))
+        }
+        "start_hub" => {
+            let port = u64_arg(&payload, "port", "port", 19740) as u16;
+            Some(result(id, crate::start_hub(port)))
+        }
+        "start_service" => Some(result(id, crate::start_service())),
+        "start_web_dashboard" => {
+            let port = u64_arg(&payload, "port", "port", 19742) as u16;
+            Some(result(id, crate::start_web_dashboard(port)))
+        }
+        "stop_alert_monitor" => Some(result(id, crate::stop_alert_monitor())),
+        "stop_fs_watcher" => Some(result(id, crate::stop_fs_watcher())),
+        "stop_hub" => Some(result(id, crate::stop_hub())),
+        "stop_service" => Some(result(id, crate::stop_service())),
+        "stop_storage_monitor" => Some(result(id, crate::stop_storage_monitor())),
+        "stop_web_dashboard" => Some(result(id, crate::stop_web_dashboard())),
+        "undo_cleanup" => {
+            let paths = match serde_json::from_value::<Vec<String>>(
+                payload
+                    .get("original_paths")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Array(Vec::new())),
+            ) {
+                Ok(paths) => paths,
+                Err(error) => return Some(err(id, format!("Invalid undo payload: {error}"))),
+            };
+            Some(result(id, crate::undo_cleanup(paths)))
+        }
+        "uninstall_service" => Some(result(id, crate::uninstall_service())),
+        _ => None,
+    }
+}
+
+fn handle_web_command(command: &str, payload: serde_json::Value) -> WebCommandResponse {
+    handle_command(command, payload, false)
+}
+
+fn handle_command(
+    command: &str,
+    payload: serde_json::Value,
+    trusted: bool,
+) -> WebCommandResponse {
+    let id = payload
+        .get("id")
+        .and_then(|value| value.as_str())
+        .unwrap_or("web-dashboard")
+        .to_string();
+
+    if !trusted && !is_web_read_only_command(command) {
         return err(
             id,
             format!(
                 "Web Dashboard command '{command}' requires desktop confirmation and is not available from browser mode"
             ),
+        );
+    }
+
+    if trusted {
+        if let Some(response) = desktop_dispatch(command, payload.clone()) {
+            return response;
+        }
+    }
+
+    if trusted && command == "clean_items" {
+        let items = match serde_json::from_value::<Vec<crate::cleaner::CleanItem>>(
+            payload
+                .get("items")
+                .cloned()
+                .unwrap_or(serde_json::Value::Array(Vec::new())),
+        ) {
+            Ok(items) => items,
+            Err(error) => return err(id, format!("Invalid cleanup payload: {error}")),
+        };
+        return ok(
+            id,
+            crate::cleaner::clean_items_with_progress(items, None, |_| {}),
         );
     }
 
@@ -442,14 +944,45 @@ fn handle_web_command(command: &str, payload: serde_json::Value) -> WebCommandRe
         },
         "preview_cleanup" => match payload.get("items").cloned() {
             Some(items) => match serde_json::from_value::<Vec<crate::cleaner::CleanItem>>(items) {
-                Ok(items) => ok(id, crate::cleaner::preview_cleanup(items)),
+                Ok(items) => ok(
+                    id,
+                    // 预览必须走与执行**同一条**判定：`clean_items` 会先 rederive
+                    // （不信任 payload 自报的 safe_to_delete / risk_level），
+                    // 这里也先 rederive，否则同一路径会出现
+                    // "preview 说可清理、clean 说已拦截"的两套结论（实测 ccache）。
+                    crate::cleaner::preview_cleanup(crate::cleaner::rederive(items)),
+                ),
                 Err(error) => err(id, format!("Invalid cleanup item payload: {error}")),
             },
             None => err(id, "Missing items payload".into()),
         },
+        "scan_cleanup_candidates" => {
+            let drive = string_arg(&payload, "drive", "D");
+            // token 必须传进去（上一轮碎片化就是因为这里传了 None，取消完全失效）
+            let token = crate::begin_cleanup_scan_token();
+            let scan_result = crate::cleanup_scan::scan_cleanup_candidates(
+                &drive,
+                |progress| {
+                    push_event(
+                        "cleanup_scan_progress",
+                        serde_json::to_value(progress).unwrap_or_default(),
+                    );
+                },
+                Some(&token),
+            );
+            crate::finish_cleanup_scan_token(&token);
+            result(id, scan_result)
+        }
         "analyze_fragmentation" => {
             let drive = string_arg(&payload, "drive", "C");
-            result(id, crate::fragmentation::analyze_drive(&drive, None))
+            // 这里原来传的是 None —— 也就是"永不取消"：cancel_fragmentation_scan 会把
+            // FRAGMENTATION_SCAN_CANCEL 里的令牌置位，但扫描侧读的是一个独立的 None，
+            // 于是取消对结果零影响（Qt 侧发出的 cancel_fragmentation_scan 一直是空转）。
+            // 照 analyze_file_aging 分支的写法接上令牌。
+            let token = crate::begin_fragmentation_scan_token();
+            let scan_result = crate::fragmentation::analyze_drive(&drive, Some(&token));
+            crate::finish_fragmentation_scan_token(&token);
+            result(id, scan_result)
         }
         "get_file_fragmentation" => {
             let path = string_arg(&payload, "path", "");
@@ -760,9 +1293,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET").to_string();
     let path = parts.next().unwrap_or("/").to_string();
+    let headers = lines
+        .filter_map(|line| {
+            let (key, value) = line.split_once(':')?;
+            Some((key.trim().to_ascii_lowercase(), value.trim().to_string()))
+        })
+        .collect();
     let body = request[header_end + 4..].to_string();
 
-    Ok(HttpRequest { method, path, body })
+    Ok(HttpRequest {
+        method,
+        path,
+        headers,
+        body,
+    })
 }
 
 fn request_complete(data: &[u8]) -> bool {

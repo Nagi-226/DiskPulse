@@ -179,6 +179,7 @@ pub struct LargeFileProgress {
     pub dirs_processed: usize,
     pub dirs_total: usize,
     pub files_found: usize,
+    pub files_processed: usize,
     pub current_path: Option<String>,
 }
 
@@ -562,6 +563,8 @@ where
     let dirs_total = top_dirs.len();
     let mut dirs_processed = 0usize;
     let mut heap: BinaryHeap<Reverse<FileEntry>> = BinaryHeap::new();
+    let mut files_processed = 0usize;
+    let mut last_emit = std::time::Instant::now();
 
     emit_large_file_progress(
         &on_progress,
@@ -569,6 +572,7 @@ where
         dirs_processed,
         dirs_total,
         heap.len(),
+        files_processed,
         Some(root),
     );
     if is_cancelled(cancel) {
@@ -580,6 +584,7 @@ where
             return Err("Large file scan cancelled".to_string());
         }
         push_file_candidate(&mut heap, &file_path, min_size, limit);
+        files_processed += 1;
     }
 
     emit_large_file_progress(
@@ -588,6 +593,7 @@ where
         dirs_processed,
         dirs_total,
         heap.len(),
+        files_processed,
         Some(root),
     );
     if is_cancelled(cancel) {
@@ -609,6 +615,21 @@ where
             };
             if entry.file_type().is_file() {
                 push_file_candidate(&mut heap, &entry.path(), min_size, limit);
+                files_processed += 1;
+                if files_processed.is_multiple_of(1000)
+                    || last_emit.elapsed() >= std::time::Duration::from_millis(300)
+                {
+                    emit_large_file_progress(
+                        &on_progress,
+                        &drive_letter,
+                        dirs_processed,
+                        dirs_total,
+                        heap.len(),
+                        files_processed,
+                        Some(&top_dir),
+                    );
+                    last_emit = std::time::Instant::now();
+                }
             }
         }
 
@@ -619,6 +640,7 @@ where
             dirs_processed,
             dirs_total,
             heap.len(),
+            files_processed,
             Some(&top_dir),
         );
         if is_cancelled(cancel) {
@@ -682,6 +704,7 @@ fn emit_large_file_progress<F>(
     dirs_processed: usize,
     dirs_total: usize,
     files_found: usize,
+    files_processed: usize,
     current_path: Option<&Path>,
 ) where
     F: Fn(LargeFileProgress),
@@ -691,6 +714,7 @@ fn emit_large_file_progress<F>(
         dirs_processed,
         dirs_total,
         files_found,
+        files_processed,
         current_path: current_path.map(|path| path.to_string_lossy().to_string()),
     });
 }
@@ -728,6 +752,17 @@ pub fn scan_top_level_dir(path: &str, cancel: Option<&AtomicBool>) -> Result<Dir
 
 /// Scan a specific directory for subdirectories (used for drill-down navigation)
 pub fn scan_directory(path: &str) -> Result<Vec<DirInfo>, String> {
+    scan_directory_with_progress_and_cancel(path, |_| {}, None)
+}
+
+pub fn scan_directory_with_progress_and_cancel<F>(
+    path: &str,
+    on_progress: F,
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<DirInfo>, String>
+where
+    F: Fn(ScanProgress) + Sync,
+{
     let path = Path::new(path);
     if !path.exists() {
         return Err(format!("Directory does not exist: {}", path.display()));
@@ -741,11 +776,36 @@ pub fn scan_directory(path: &str) -> Result<Vec<DirInfo>, String> {
         .flatten()
         .collect();
 
+    let drive_letter = path
+        .components()
+        .next()
+        .map(|component| component.as_os_str().to_string_lossy().to_string())
+        .unwrap_or_default();
+    on_progress(ScanProgress {
+        drive_letter: drive_letter.clone(),
+        processed: 0,
+        total: entries.len(),
+        current_path: Some(path.to_string_lossy().to_string()),
+        phase: ScanPhase::Walking,
+        partial_results: None,
+    });
+
     let mut dirs: Vec<DirInfo> = Vec::new();
     let mut files_size: u64 = 0;
     let mut files_count: u64 = 0;
 
-    for entry in entries {
+    for (index, entry) in entries.iter().enumerate() {
+        if is_cancelled(cancel) {
+            return Err("Scan cancelled".to_string());
+        }
+        on_progress(ScanProgress {
+            drive_letter: drive_letter.clone(),
+            processed: index,
+            total: entries.len(),
+            current_path: Some(entry.path().to_string_lossy().to_string()),
+            phase: ScanPhase::Streaming,
+            partial_results: None,
+        });
         let entry_path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
 
@@ -753,7 +813,7 @@ pub fn scan_directory(path: &str) -> Result<Vec<DirInfo>, String> {
             if name.starts_with('$') || name == "System Volume Information" {
                 continue;
             }
-            let (size, file_count, dir_count) = calculate_dir_size(&entry_path, None)?;
+            let (size, file_count, dir_count) = calculate_dir_size(&entry_path, cancel)?;
             dirs.push(DirInfo {
                 name,
                 path: entry_path.to_string_lossy().to_string(),
@@ -785,6 +845,14 @@ pub fn scan_directory(path: &str) -> Result<Vec<DirInfo>, String> {
         });
     }
 
+    on_progress(ScanProgress {
+        drive_letter,
+        processed: entries.len(),
+        total: entries.len(),
+        current_path: Some(path.to_string_lossy().to_string()),
+        phase: ScanPhase::Complete,
+        partial_results: None,
+    });
     dirs.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     Ok(dirs)
 }
