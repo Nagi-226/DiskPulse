@@ -169,7 +169,7 @@ Frontend (React/TS)  <-->  Tauri IPC  <-->  Rust Backend
 | Layer | Stack |
 |-------|-------|
 | Desktop Shell | Tauri 2.x |
-| Backend | Rust — 40 source files, 6 platform traits, 147 tests |
+| Backend | Rust — 50 source files, 6 platform traits, 226 `#[test]` cases |
 | Frontend | React 19 + TypeScript 5 + Tailwind CSS 4 |
 | Visualization | ECharts 6 + D3 7 |
 | Storage | SQLite (via rusqlite) |

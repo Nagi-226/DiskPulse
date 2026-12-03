@@ -169,7 +169,7 @@ diskpulse --cli export C json scan
 | 层级 | 技术栈 |
 |------|--------|
 | 桌面框架 | Tauri 2.x |
-| 后端 | Rust — 40 个源文件、6 个平台 trait、147 项测试 |
+| 后端 | Rust — 50 个源文件、6 个平台 trait、226 项测试 |
 | 前端 | React 19 + TypeScript 5 + Tailwind CSS 4 |
 | 可视化 | ECharts 6 + D3 7 |
 | 存储 | SQLite（通过 rusqlite） |

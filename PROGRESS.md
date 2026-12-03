@@ -1,6 +1,6 @@
 # DiskPulse Progress Snapshot
 
-> **Last updated**: 2026-06-09
+> **Last updated**: 2026-12-03
 > **Purpose**: Fast context sync for resuming DiskPulse development.
 
 ## Current Baseline
@@ -10,6 +10,8 @@
 - **Full plans**: `docs/v0.8.0-plan.md` (M1 details) + `docs/v1.0.0-plan.md` (M1–M4 master plan, 4 milestones, 14 feature versions)
 - **Status**: v0.9.3 local Web Dashboard implementation is complete for localhost static serving, browser API bridge, read-only REST routing, and cleanup-command blocking. v0.8.1-v0.8.2 local readiness is complete; SignPath approval/secrets, public relay deployment, DNS/TLS, and real cross-WAN hardware validation remain external gates that can be handled from Claude Code/CI.
 - **Last verified**: 2026-06-09 v0.9.3 local web gate passed `npm run verify:m3-web-dashboard`, `npm run typecheck`, `npm run build:webui`, `npm run build:web`, and `cargo metadata --no-deps --manifest-path src-tauri\Cargo.toml --format-version 1`. `cargo check --manifest-path src-tauri\Cargo.toml` was attempted but timed out locally while Cargo stayed running without output. Previous 2026-06-08 v0.9.2 full gate passed `cargo test --manifest-path src-tauri\Cargo.toml` (150/150), `cargo clippy --manifest-path src-tauri\Cargo.toml -- -D warnings`, `npm run verify:m3-cloud-sync`, `npm run verify:m3-relay`, `npm run verify:m2-intelligence`, `npm run verify:m1-release`, `npm run verify:signing`, `npm run verify:linux-ci`.
+
+- **Source test inventory (2026-12-03)**: `src-tauri/src` contains **226** `#[test]` attributes, counted with `grep -rcF "#[test]" src-tauri/src | awk -F: '{s+=$2} END{print s}'`. This is a static source count, not a new `cargo test` run.
 
 ## What Works Right Now
 
@@ -116,7 +118,7 @@
 - NSIS: `src-tauri/target/release/bundle/nsis/DiskPulse_0.7.0_x64-setup.exe`
 - NSIS SHA256: `CDE2529CFACD7D49D77F83C9615EC02C4DE138B36C00FED0B4A938FA79820411`
 - CLI smoke: `cargo run -- --cli health C --json` returned health JSON in < 10s including dev build overhead.
-- All 119 tests passing; 0 clippy warnings; MSI + NSIS Windows installers generated.
+- v0.7.0 historical baseline: all 119 tests passing; 0 clippy warnings; MSI + NSIS Windows installers generated.
 
 ## v0.5.0 Release Artifacts
 
@@ -304,8 +306,8 @@ v0.6.0 made DiskPulse fast and everywhere. v0.7.0 makes it **smart** — from "s
 
 | Task | Status |
 |------|--------|
-| Integration tests (5 pipelines: scan/intelligence/cleanup/service/hub) | ✅ Covered by 119-test suite |
-| Target: 115+ tests (86 → 115, +29 new) | ✅ 119 tests |
+| Integration tests (5 pipelines: scan/intelligence/cleanup/service/hub) | ✅ Covered by the v0.7.0 historical 119-test suite |
+| Target: 115+ tests (86 → 115, +29 new) | ✅ 119 tests (v0.7.0 historical baseline) |
 | Docs sync: CLAUDE.md, PROGRESS.md, CHANGELOG.md, CODEX.md, README | ✅ Updated |
 | Version bump to 0.7.0 (Cargo.toml, package.json, tauri.conf.json) | ✅ Complete |
 | Build verification: Windows (MSI/NSIS) + Linux (.deb/.AppImage) + macOS (.dmg) | ✅ Windows MSI/NSIS generated; Linux/macOS CI-ready |
@@ -579,7 +581,7 @@ v0.8.0 made DiskPulse production-ready with deep intelligence. The v1.0.0 journe
 | v0.6.5 | ML Anomaly Detection | ✅ | Holt-Winters + Modified Z-Score, `anomaly` module |
 | v0.6.6 | Smart Recommendations v2 | ✅ | Urgency multiplier, behavior learning, health radar |
 | v0.6.7 | Multi-Device Dashboard | ✅ | WebSocket Hub, mDNS, pairing, remote device selector |
-| v0.7.0 | Intelligent Ops Platform | ✅ Complete | 119 tests, Windows MSI/NSIS generated, docs synced |
+| v0.7.0 | Intelligent Ops Platform | ✅ Complete | 119 tests (v0.7.0 historical baseline), Windows MSI/NSIS generated, docs synced |
 | v0.7.1 | Code Signing Foundation | ✅ Local | SignPath config, CI signing hook, Homebrew Cask template, signing docs |
 | v0.7.2 | Linux Native CI | ✅ Local | ubuntu-latest deps, .deb/.AppImage verification, trash-rs fallback, inotify parser test, Linux CI docs |
 | v0.8.0 | Production-Ready Deep Intelligence | ✅ Local | 129 tests, fragmentation, anomaly fusion fallback, 6D health, predictive cleanup, file classification |
